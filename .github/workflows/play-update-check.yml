@@ -1,0 +1,93 @@
+name: Google Play updates
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/play-update-check.yml'
+      - '.github/workflows/analyze.yml'
+      - 'apps/*/app.json'
+      - 'scripts/check_play_updates.py'
+      - 'scripts/play_common.py'
+      - 'tests/test_play_updates.py'
+  pull_request:
+    paths:
+      - '.github/workflows/play-update-check.yml'
+      - '.github/workflows/analyze.yml'
+      - 'apps/*/app.json'
+      - 'scripts/check_play_updates.py'
+      - 'scripts/play_common.py'
+      - 'tests/test_play_updates.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apk-analy-google-play-${{ github.event.pull_request.number || 'monitor' }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Test Google Play update detection and issue deduplication
+        run: python3 -m unittest discover -s tests -p 'test_play_updates.py' -v
+
+  check:
+    if: github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      has_updates: ${{ steps.detect.outputs.has_updates }}
+      updates: ${{ steps.detect.outputs.updates }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check Google Play and open issues for new releases
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_play_updates.py --create-issue
+
+  auto-update:
+    needs: check
+    if: needs.check.outputs.has_updates == 'true'
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJSON(needs.check.outputs.updates) }}
+    uses: ./.github/workflows/analyze.yml
+    with:
+      prompt: ${{ matrix.prompt }}
+      target: ${{ matrix.play_url }}
+      app_name: ${{ matrix.slug }}
+      target_version: ${{ matrix.version }}
+      issue_number: ${{ matrix.issue_number }}
+      attempt: '1'
+      max_attempts: '8'
+      reset_progress: false
+    secrets: inherit

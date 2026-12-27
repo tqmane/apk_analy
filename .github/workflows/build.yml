@@ -1,0 +1,113 @@
+name: Build LSPosed Modules
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: 'Build only this app slug (optional)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-modules-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Run helper unit tests
+        run: python3 -m unittest discover -s tests -v
+
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      apps: ${{ steps.find.outputs.apps }}
+      has_apps: ${{ steps.find.outputs.has_apps }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Discover apps/<slug> modules
+        id: find
+        env:
+          APP_FILTER: ${{ inputs.app || '' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          from pathlib import Path
+          app_filter = os.environ.get("APP_FILTER", "").strip()
+          apps = []
+          apps_dir = Path("apps")
+          if apps_dir.is_dir():
+              for build_file in sorted(apps_dir.glob("*/build.gradle.kts")):
+                  slug = build_file.parent.name
+                  if app_filter and slug != app_filter:
+                      continue
+                  apps.append(slug)
+          print("apps=" + json.dumps(apps))
+          print("has_apps=" + ("true" if apps else "false"))
+          PY
+          cat "$GITHUB_OUTPUT"
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.has_apps == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.discover.outputs.apps) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0'
+          log-accepted-android-sdk-licenses: false
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+      - name: Validate mandatory rules for ${{ matrix.app }}
+        run: python3 scripts/validate_app.py "apps/${{ matrix.app }}"
+      - name: Build and lint ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          tasks=(":apps:${{ matrix.app }}:assembleDebug" ":apps:${{ matrix.app }}:lintDebug")
+          if find "apps/${{ matrix.app }}/src/test" -type f 2>/dev/null | grep -q .; then
+            tasks+=(":apps:${{ matrix.app }}:testDebugUnitTest")
+          fi
+          bash ./gradlew --no-daemon "${tasks[@]}"
+      - name: Upload ${{ matrix.app }} debug APK
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: apk-analy-${{ matrix.app }}-${{ github.run_number }}
+          path: |
+            apps/${{ matrix.app }}/build/outputs/apk/debug/*.apk
+            apps/${{ matrix.app }}/build/reports/
+          if-no-files-found: ignore
+          retention-days: 14
