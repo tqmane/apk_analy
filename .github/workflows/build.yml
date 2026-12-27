@@ -100,6 +100,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
@@ -126,20 +127,38 @@ jobs:
           fi
           ls -la /dev/kvm
           test -r /dev/kvm -a -w /dev/kvm
-      - name: Resolve optional Google Play target
+      - name: Determine target Google Play app for emulator verification
         id: play_target
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.target != '' }}
         env:
-          TARGET_INPUT: ${{ inputs.target }}
+          MANUAL_TARGET: ${{ inputs.target || '' }}
+          BASE_REF: ${{ github.base_ref || '' }}
+          HAS_GPLAY: ${{ secrets.GPLAY_EMAIL != '' && secrets.GPLAY_AAS_TOKEN != '' && 'true' || 'false' }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/apk_analy
-          python3 scripts/prepare_target.py \
-            --target "$TARGET_INPUT" \
-            --output-json /tmp/apk_analy/target.json
-      - name: Download optional Google Play arm64 APK
+          if [[ "$HAS_GPLAY" != "true" ]]; then
+            echo "Google Play secrets unavailable; running base arm64 module emulator test only."
+            exit 0
+          fi
+          target="$MANUAL_TARGET"
+          slug_override=""
+          if [[ -z "$target" && -n "$BASE_REF" ]]; then
+            git fetch origin "$BASE_REF" --depth=50 || true
+            changed_app_json=$(git diff --name-only "origin/${BASE_REF}...HEAD" -- 'apps/*/app.json' | head -n 1 || true)
+            if [[ -n "$changed_app_json" && -f "$changed_app_json" ]]; then
+              target=$(jq -r '.play_url // .package // empty' "$changed_app_json")
+              slug_override=$(jq -r '.slug // empty' "$changed_app_json")
+            fi
+          fi
+          if [[ -n "$target" ]]; then
+            mkdir -p /tmp/apk_analy
+            python3 scripts/prepare_target.py \
+              --target "$target" \
+              --app-name "$slug_override" \
+              --output-json /tmp/apk_analy/target.json
+          fi
+      - name: Download target Google Play arm64 APK
         id: play_apk
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.target != '' }}
+        if: ${{ steps.play_target.outputs.package != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           GPLAY_EMAIL: ${{ secrets.GPLAY_EMAIL }}
