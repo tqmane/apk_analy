@@ -116,9 +116,15 @@ jobs:
           path: /tmp/arm64-test-apks
       - name: Enable KVM permissions
         run: |
+          ls -la /tmp/arm64-test-apks
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle || true
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 0666 /dev/kvm
+          fi
+          ls -la /dev/kvm
           test -r /dev/kvm -a -w /dev/kvm
       - name: Resolve optional Google Play target
         id: play_target
