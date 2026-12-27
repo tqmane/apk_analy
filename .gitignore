@@ -2,6 +2,8 @@
 .kotlin/
 .idea/
 **/build/
+dist/
+dist-arm64/
 local.properties
 *.iml
 *.log

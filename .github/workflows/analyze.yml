@@ -14,7 +14,7 @@ on:
         required: true
         type: string
       app_name:
-        description: 'アプリディレクトリ名の上書き（省略時は Play タイトルから生成）'
+        description: 'アプリ識別スラグの上書き（省略時は Play タイトルから生成）'
         required: false
         default: ''
         type: string
@@ -42,6 +42,11 @@ on:
         description: '既存の解析ブランチを無視して最初からやり直す'
         required: false
         default: false
+        type: boolean
+      run_emulator_test:
+        description: 'ビルド後にAndroidエミュレータでarm64 APKとDexKit解決を検証する'
+        required: false
+        default: true
         type: boolean
   workflow_call:
     inputs:
@@ -75,6 +80,10 @@ on:
         required: false
         default: false
         type: boolean
+      run_emulator_test:
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -91,7 +100,7 @@ jobs:
   analyze:
     runs-on: ubuntu-24.04
     # GitHub Actions' hard maximum is 6 hours. The agent step is capped at 5.5 hours
-    # so checkpointing, verification, PR creation, and continuation dispatch still run.
+    # so checkpointing, build + emulator verification, PR creation, and continuation dispatch still run.
     timeout-minutes: 360
     env:
       MODEL_ID: ${{ vars.CORALBRICKS_MODEL || 'deepseek-v4.1-flash-abliterated-value' }}
@@ -145,6 +154,13 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0'
           log-accepted-android-sdk-licenses: false
+
+      - name: Enable KVM permissions for post-agent Android Emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chown -R "$USER:$USER" "$ANDROID_HOME" || true
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
@@ -211,7 +227,7 @@ jobs:
           echo "resume=$resume" >> "$GITHUB_OUTPUT"
           echo "Branch: $branch (resume=$resume)"
 
-      - name: Scaffold app or restore resumable analysis state
+      - name: Scaffold app handler in unified module or restore resumable state
         id: scaffold
         env:
           SLUG: ${{ steps.target.outputs.slug }}
@@ -332,31 +348,83 @@ jobs:
           remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push "$remote_url" "HEAD:refs/heads/${BRANCH}"
 
-      - name: Validate mandatory rules and build the app module
-        id: verify
+      - name: Validate mandatory rules and build the unified module
+        id: compile
         if: always()
         env:
           SLUG: ${{ steps.target.outputs.slug }}
+          RUN_EMULATOR: ${{ inputs.run_emulator_test != false && 'true' || 'false' }}
         run: |
           set +e
-          build_ok=false
+          compile_ok=false
           python3 scripts/validate_app.py "apps/$SLUG"
           validate_rc=$?
           build_rc=1
+          arm64_rc=0
           if [[ $validate_rc -eq 0 ]]; then
-            tasks=(":apps:$SLUG:assembleDebug" ":apps:$SLUG:lintDebug")
-            if find "apps/$SLUG/src/test" -type f 2>/dev/null | grep -q .; then
-              tasks+=(":apps:$SLUG:testDebugUnitTest")
-            fi
-            bash ./gradlew --no-daemon "${tasks[@]}"
+            bash ./gradlew --no-daemon :app:assembleDebug :app:lintDebug :app:testDebugUnitTest
             build_rc=$?
+            if [[ $build_rc -eq 0 ]]; then
+              cp app/build/outputs/apk/debug/app-debug.apk /tmp/apk_analy/apk_analy-debug.apk
+              if [[ "$RUN_EMULATOR" == "true" ]]; then
+                bash ./gradlew --no-daemon -Parm64Only=true :app:assembleDebug :app:assembleDebugAndroidTest
+                arm64_rc=$?
+                if [[ $arm64_rc -eq 0 ]]; then
+                  cp app/build/outputs/apk/debug/app-debug.apk /tmp/apk_analy/app-arm64-debug.apk
+                  cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk /tmp/apk_analy/app-debug-androidTest.apk
+                fi
+              fi
+            fi
           fi
-          if [[ $validate_rc -eq 0 && $build_rc -eq 0 ]]; then
-            build_ok=true
+          if [[ $validate_rc -eq 0 && $build_rc -eq 0 && $arm64_rc -eq 0 ]]; then
+            compile_ok=true
+          fi
+          echo "compile_ok=$compile_ok" >> "$GITHUB_OUTPUT"
+          echo "Compile verification compile_ok=$compile_ok"
+          exit 0
+
+      - name: Run arm64 Android Emulator test against target APK
+        id: emulator
+        if: ${{ always() && steps.compile.outputs.compile_ok == 'true' && inputs.run_emulator_test != false }}
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          ARM64_MODULE_APK: /tmp/apk_analy/app-arm64-debug.apk
+          ANDROID_TEST_APK: /tmp/apk_analy/app-debug-androidTest.apk
+          TARGET_APK: /tmp/apk_analy/base.apk
+          TARGET_SPLITS_DIR: /tmp/apk_analy/splits
+          TARGET_PACKAGE: ${{ steps.target.outputs.package }}
+          TARGET_SLUG: ${{ steps.target.outputs.slug }}
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 4096M
+          heap-size: 512M
+          disk-size: 6G
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
+          script: bash scripts/emulator_test.sh
+
+      - name: Evaluate verification outcome
+        id: verify
+        if: always()
+        env:
+          COMPILE_OK: ${{ steps.compile.outputs.compile_ok || 'false' }}
+          RUN_EMULATOR: ${{ inputs.run_emulator_test != false && 'true' || 'false' }}
+          EMULATOR_OUTCOME: ${{ steps.emulator.outcome || 'skipped' }}
+        run: |
+          set -euo pipefail
+          build_ok=false
+          if [[ "$COMPILE_OK" == "true" ]]; then
+            if [[ "$RUN_EMULATOR" != "true" || "$EMULATOR_OUTCOME" == "success" ]]; then
+              build_ok=true
+            fi
           fi
           echo "build_ok=$build_ok" >> "$GITHUB_OUTPUT"
-          echo "Verification build_ok=$build_ok"
-          exit 0
+          echo "Final verification build_ok=$build_ok (compile_ok=$COMPILE_OK, emulator=$EMULATOR_OUTCOME)"
 
       - name: Finalize status, open PR, or dispatch continuation run
         id: finalize
@@ -381,13 +449,13 @@ jobs:
             --run-url "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             --agent-summary "$AGENT_SUMMARY"
 
-      - name: Upload built module APK
+      - name: Upload built unified module APK
         if: always() && steps.target.outputs.slug != ''
         uses: actions/upload-artifact@v7
         with:
           name: apk-analy-${{ steps.target.outputs.slug }}-${{ github.run_number }}
           path: |
-            apps/${{ steps.target.outputs.slug }}/build/outputs/apk/debug/*.apk
-            apps/${{ steps.target.outputs.slug }}/build/reports/
+            /tmp/apk_analy/apk_analy-debug.apk
+            app/build/reports/
           if-no-files-found: ignore
           retention-days: 14
