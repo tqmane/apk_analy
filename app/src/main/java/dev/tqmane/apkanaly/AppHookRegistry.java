@@ -7,7 +7,7 @@ import java.util.List;
 /** Registry of all per-app hook handlers bundled into the single apk_analy module. */
 public final class AppHookRegistry {
     private static final List<AppHookHandler> HANDLERS = Collections.unmodifiableList(Arrays.<AppHookHandler>asList(
-            // Managed automatically by scripts/scaffold_app.py (sorted by slug).
+            new dev.tqmane.apkanaly.apps.setlog.SetlogHandler()
     ));
 
     private AppHookRegistry() {
