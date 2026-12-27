@@ -139,19 +139,23 @@ public final class ApkAnalyEmulatorTest {
         }
 
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
-        PackageManager pm = context.getPackageManager();
-        ApplicationInfo targetInfo = pm.getApplicationInfo(targetPackage, 0);
-        assertNotNull("Target package not installed: " + targetPackage, targetInfo);
-        assertNotNull("Target sourceDir is null", targetInfo.sourceDir);
-        assertTrue("Target base APK not readable: " + targetInfo.sourceDir, new File(targetInfo.sourceDir).isFile());
+        String targetApkPath = args.getString("targetApkPath", "").trim();
+        if (targetApkPath.isEmpty()) {
+            PackageManager pm = context.getPackageManager();
+            ApplicationInfo targetInfo = pm.getApplicationInfo(targetPackage, 0);
+            assertNotNull("Target package not installed: " + targetPackage, targetInfo);
+            assertNotNull("Target sourceDir is null", targetApkPath);
+            targetApkPath = targetApkPath;
+        }
+        assertTrue("Target base APK not readable: " + targetApkPath, new File(targetApkPath).isFile());
 
         ApplicationInfo selfInfo = context.getApplicationInfo();
         assertTrue(DexKitLoader.ensureLoaded(selfInfo.sourceDir, selfInfo));
 
-        try (DexKitBridge bridge = DexKitLoader.open(targetInfo.sourceDir)) {
-            assertNotNull("DexKitBridge failed to open target APK: " + targetInfo.sourceDir, bridge);
+        try (DexKitBridge bridge = DexKitLoader.open(targetApkPath)) {
+            assertNotNull("DexKitBridge failed to open target APK: " + targetApkPath, bridge);
             int dexCount = bridge.getDexNum();
-            Log.i(TAG, "Opened target APK " + targetPackage + " (" + targetInfo.sourceDir + ") dexNum=" + dexCount);
+            Log.i(TAG, "Opened target APK " + targetPackage + " (" + targetApkPath + ") dexNum=" + dexCount);
             assertTrue("Target APK contains no DEX files", dexCount > 0);
 
             AppHookHandler handler = !targetSlug.isEmpty()

@@ -117,6 +117,14 @@ adb logcat -c || true
 inst_args=(-w -r -e expectArm64Process true)
 if [[ -n "$TARGET_PACKAGE" ]]; then
   inst_args+=(-e targetPackage "$TARGET_PACKAGE")
+  device_apk_path="$(adb shell pm path "$TARGET_PACKAGE" 2>/dev/null | tr -d '\r' | sed 's/^package://' | grep -E '/base\.apk$' | head -n 1 || true)"
+  if [[ -z "$device_apk_path" ]]; then
+    device_apk_path="$(adb shell pm path "$TARGET_PACKAGE" 2>/dev/null | tr -d '\r' | sed 's/^package://' | head -n 1 || true)"
+  fi
+  if [[ -n "$device_apk_path" ]]; then
+    echo "Resolved on-device APK for ${TARGET_PACKAGE}: ${device_apk_path}"
+    inst_args+=(-e targetApkPath "$device_apk_path")
+  fi
 fi
 if [[ -n "$TARGET_SLUG" ]]; then
   inst_args+=(-e targetSlug "$TARGET_SLUG")
