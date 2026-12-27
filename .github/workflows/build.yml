@@ -1,4 +1,4 @@
-name: Build LSPosed Modules
+name: Build & Test LSPosed Module
 
 on:
   push:
@@ -6,17 +6,22 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      app:
-        description: 'Build only this app slug (optional)'
+      target:
+        description: 'エミュレータで追加検証するGoogle Play URLまたはパッケージ名（任意）'
         required: false
         default: ''
         type: string
+      skip_emulator:
+        description: 'Androidエミュレータ(arm64)テストをスキップする'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-modules-${{ github.event.pull_request.number || github.ref }}
+  group: build-module-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -33,52 +38,16 @@ jobs:
       - name: Run helper unit tests
         run: python3 -m unittest discover -s tests -v
 
-  discover:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      apps: ${{ steps.find.outputs.apps }}
-      has_apps: ${{ steps.find.outputs.has_apps }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Discover apps/<slug> modules
-        id: find
-        env:
-          APP_FILTER: ${{ inputs.app || '' }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, os
-          from pathlib import Path
-          app_filter = os.environ.get("APP_FILTER", "").strip()
-          apps = []
-          apps_dir = Path("apps")
-          if apps_dir.is_dir():
-              for build_file in sorted(apps_dir.glob("*/build.gradle.kts")):
-                  slug = build_file.parent.name
-                  if app_filter and slug != app_filter:
-                      continue
-                  apps.append(slug)
-          print("apps=" + json.dumps(apps))
-          print("has_apps=" + ("true" if apps else "false"))
-          PY
-          cat "$GITHUB_OUTPUT"
-
   build:
-    needs: discover
-    if: needs.discover.outputs.has_apps == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        app: ${{ fromJSON(needs.discover.outputs.apps) }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - name: Set up JDK
         uses: actions/setup-java@v6
         with:
@@ -91,23 +60,134 @@ jobs:
           log-accepted-android-sdk-licenses: false
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
-      - name: Validate mandatory rules for ${{ matrix.app }}
-        run: python3 scripts/validate_app.py "apps/${{ matrix.app }}"
-      - name: Build and lint ${{ matrix.app }}
+      - name: Validate unified module mandatory rules
+        run: python3 scripts/validate_app.py
+      - name: Build, lint, and unit-test unified LSPosed module
         run: |
           set -euo pipefail
-          tasks=(":apps:${{ matrix.app }}:assembleDebug" ":apps:${{ matrix.app }}:lintDebug")
-          if find "apps/${{ matrix.app }}/src/test" -type f 2>/dev/null | grep -q .; then
-            tasks+=(":apps:${{ matrix.app }}:testDebugUnitTest")
-          fi
-          bash ./gradlew --no-daemon "${tasks[@]}"
-      - name: Upload ${{ matrix.app }} debug APK
+          bash ./gradlew --no-daemon :app:assembleDebug :app:lintDebug :app:testDebugUnitTest
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/apk_analy-debug.apk
+      - name: Build arm64-only test APK and androidTest APK for emulator
+        run: |
+          set -euo pipefail
+          bash ./gradlew --no-daemon -Parm64Only=true :app:assembleDebug :app:assembleDebugAndroidTest
+          mkdir -p dist-arm64
+          cp app/build/outputs/apk/debug/app-debug.apk dist-arm64/app-arm64-debug.apk
+          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk dist-arm64/app-debug-androidTest.apk
+      - name: Upload unified debug APK and reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: apk-analy-${{ matrix.app }}-${{ github.run_number }}
+          name: apk-analy-module-${{ github.run_number }}
           path: |
-            apps/${{ matrix.app }}/build/outputs/apk/debug/*.apk
-            apps/${{ matrix.app }}/build/reports/
+            dist/apk_analy-debug.apk
+            app/build/reports/
           if-no-files-found: ignore
           retention-days: 14
+      - name: Upload arm64 emulator test APKs
+        uses: actions/upload-artifact@v7
+        with:
+          name: apk-analy-arm64-test-apks
+          path: dist-arm64/*.apk
+          retention-days: 1
+
+  emulator-test:
+    needs: build
+    if: ${{ inputs.skip_emulator != true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Download arm64 test APKs
+        uses: actions/download-artifact@v7
+        with:
+          name: apk-analy-arm64-test-apks
+          path: /tmp/arm64-test-apks
+      - name: Enable KVM permissions
+        run: |
+          ls -la /tmp/arm64-test-apks
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle || true
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 0666 /dev/kvm
+          fi
+          ls -la /dev/kvm
+          test -r /dev/kvm -a -w /dev/kvm
+      - name: Determine target Google Play app for emulator verification
+        id: play_target
+        env:
+          MANUAL_TARGET: ${{ inputs.target || '' }}
+          BASE_REF: ${{ github.base_ref || '' }}
+          HAS_GPLAY: ${{ secrets.GPLAY_EMAIL != '' && secrets.GPLAY_AAS_TOKEN != '' && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          if [[ "$HAS_GPLAY" != "true" ]]; then
+            echo "Google Play secrets unavailable; running base arm64 module emulator test only."
+            exit 0
+          fi
+          target="$MANUAL_TARGET"
+          slug_override=""
+          if [[ -z "$target" && -n "$BASE_REF" ]]; then
+            git fetch origin "$BASE_REF" --depth=50 || true
+            changed_app_json=$(git diff --name-only "origin/${BASE_REF}...HEAD" -- 'apps/*/app.json' | head -n 1 || true)
+            if [[ -n "$changed_app_json" && -f "$changed_app_json" ]]; then
+              target=$(jq -r '.play_url // .package // empty' "$changed_app_json")
+              slug_override=$(jq -r '.slug // empty' "$changed_app_json")
+            fi
+          fi
+          if [[ -n "$target" ]]; then
+            mkdir -p /tmp/apk_analy
+            python3 scripts/prepare_target.py \
+              --target "$target" \
+              --app-name "$slug_override" \
+              --output-json /tmp/apk_analy/target.json
+          fi
+      - name: Download target Google Play arm64 APK
+        id: play_apk
+        if: ${{ steps.play_target.outputs.package != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GPLAY_EMAIL: ${{ secrets.GPLAY_EMAIL }}
+          GPLAY_AAS_TOKEN: ${{ secrets.GPLAY_AAS_TOKEN }}
+          PACKAGE: ${{ steps.play_target.outputs.package }}
+          OUT_DIR: /tmp/apk_analy
+        run: |
+          set -euo pipefail
+          bash scripts/download_apk.sh
+          echo "target_apk=/tmp/apk_analy/base.apk" >> "$GITHUB_OUTPUT"
+          echo "splits_dir=/tmp/apk_analy/splits" >> "$GITHUB_OUTPUT"
+      - name: Run arm64 Android Emulator tests
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          ARM64_MODULE_APK: /tmp/arm64-test-apks/app-arm64-debug.apk
+          ANDROID_TEST_APK: /tmp/arm64-test-apks/app-debug-androidTest.apk
+          TARGET_APK: ${{ steps.play_apk.outputs.target_apk || '' }}
+          TARGET_SPLITS_DIR: ${{ steps.play_apk.outputs.splits_dir || '' }}
+          TARGET_PACKAGE: ${{ steps.play_target.outputs.package || '' }}
+          TARGET_SLUG: ${{ steps.play_target.outputs.slug || '' }}
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 4096M
+          heap-size: 512M
+          disk-size: 6G
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
+          script: bash scripts/emulator_test.sh

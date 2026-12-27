@@ -90,4 +90,5 @@ jobs:
       attempt: '1'
       max_attempts: '8'
       reset_progress: false
+      run_emulator_test: true
     secrets: inherit

@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import play_common as common
+from scaffold_app import sync_unified_registry_and_scope
 
 
 def now_iso() -> str:
@@ -58,7 +59,7 @@ def build_pr_body(repo: Path, app_dir: Path, slug: str, app_json: dict, input_js
     name = app_json.get("name") or input_json.get("name") or slug
     version = input_json.get("target_version", "")
     version_code = input_json.get("target_version_code", "")
-    title = f"feat({slug}): LSPosed module for {name} {version} ({version_code})"
+    title = f"feat({slug}): support {name} {version} ({version_code}) in unified LSPosed module"
     summary = ""
     summary_file = app_dir / "analysis" / "summary.md"
     if summary_file.is_file():
@@ -70,10 +71,15 @@ def build_pr_body(repo: Path, app_dir: Path, slug: str, app_json: dict, input_js
     prompt = str(input_json.get("prompt", "")).strip()
     if len(prompt) > 2000:
         prompt = prompt[:2000].rstrip() + "…"
+    handler_class = app_json.get("handler_class") or input_json.get("handler_class") or ""
+    source_dir = app_json.get("source_dir") or input_json.get("handler_source_dir") or ""
     lines = [
         f"## {name} `{version}` (`{version_code}`)",
         "",
-        f"- App directory: `apps/{slug}`",
+        "- Unified module: `:app` (`dev.tqmane.apkanaly.ApkAnalyModule`)",
+        f"- App metadata: `apps/{slug}`",
+        f"- Handler class: `{handler_class}`" if handler_class else "",
+        f"- Handler source: `{source_dir}`" if source_dir else "",
         f"- Package: `{app_json.get('package', input_json.get('package', ''))}`",
         f"- Google Play: {app_json.get('play_url', input_json.get('play_url', ''))}",
         f"- Run: {run_url}" if run_url else "",
@@ -86,17 +92,18 @@ def build_pr_body(repo: Path, app_dir: Path, slug: str, app_json: dict, input_js
         "",
         summary or "(エージェント出力なし)",
         "",
-        "### 必須ルール確認",
+        "### 必須ルール・CI検証確認",
         "",
+        "- 単一統合モジュール `:app` にバンドル (`AppHookRegistry` / `META-INF/xposed/scope.list` 更新)",
         "- libxposed API 102 (`io.github.libxposed:api:102.0.0`, `minApiVersion=102`, `targetApiVersion=102`)",
         "- DexKit 必須使用 (`org.luckypray:dexkit:2.3.0`, `DexKitBridge` による動的解決)",
         "- 難読化クラスの直接フックなし（DexKit で解決したハンドルをフック）",
-        "- `scripts/validate_app.py` と per-app Gradle build 成功",
+        "- `scripts/validate_app.py`・`:app` Gradle ビルド・Android エミュレータ (arm64-v8a) 検証成功",
     ]
     issue_number = str(state.get("issue_number") or input_json.get("issue_number") or "").strip()
     if issue_number:
         lines.extend(["", f"Closes #{issue_number}"])
-    return title, "\n".join(line for line in lines if line is not None).rstrip() + "\n"
+    return title, "\n".join(line for line in lines if line != "").rstrip() + "\n"
 
 
 def open_or_update_pr(repo: str, token: str, branch: str, title: str, body: str) -> int:
@@ -200,7 +207,7 @@ def main() -> int:
         if done_marker.is_file() and not build_ok:
             done_marker.unlink()
         state["status"] = "in_progress"
-        state["last_error"] = "verification build failed" if not build_ok else "agent did not create analysis/DONE"
+        state["last_error"] = "verification build/emulator check failed" if not build_ok else "agent did not create analysis/DONE"
         app_json["status"] = "in_progress"
         attempt = int(state.get("attempt", 1))
         max_attempts = int(state.get("max_attempts", 8))
@@ -210,10 +217,11 @@ def main() -> int:
 
     write_json(state_path, state)
     write_json(app_json_path, app_json)
+    sync_unified_registry_and_scope(repo_root)
 
     commit_message = (
-        f"feat({args.slug}): add/update LSPosed module for {app_json.get('name', args.slug)} "
-        f"{input_json.get('target_version', '')}"
+        f"feat({args.slug}): support {app_json.get('name', args.slug)} "
+        f"{input_json.get('target_version', '')} in unified LSPosed module"
         if completed
         else f"chore({args.slug}): checkpoint analysis attempt {state.get('attempt', 1)} [skip ci]"
     )

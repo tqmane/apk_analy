@@ -68,10 +68,11 @@ def ensure_issue(app: dict, current: dict, repository: str, token: str, run_url:
         f"{marker}\n\n"
         f"[Google Playの{name}]({app['play_url']})で更新を検知しました。\n\n"
         f"- アプリ: `{name}` (`apps/{app['slug']}`)\n"
+        f"- 統合モジュール: `:app` (`dev.tqmane.apkanaly`)\n"
         f"- パッケージ: `{app['package']}`\n"
         f"- バージョン: `{current['version']}`\n"
         f"- ストア更新日時: {updated}\n\n"
-        f"このIssueから自動解析・LSPosedモジュール更新ワークフローを起動します。\n\n"
+        f"このIssueから自動解析・統合LSPosedモジュール更新ワークフローを起動します。\n\n"
         f"[検知したCI実行]({run_url})\n"
     )
     issue = common.github_api(
